@@ -57,7 +57,7 @@ try {
   // المتغيرات من المنصة
 }
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const HOST = process.env.HOST || '0.0.0.0';
 const PORT = Number(process.env.PORT || 8080);
 const ACCESS_KEY = (process.env.ACCESS_KEY || '').trim();
@@ -429,7 +429,7 @@ function enqueue(ev) {
 
 // تشخيص يظهر في سجل الاستضافة: هل تصل الرسائل؟ هل تُفك؟
 const pushStats = { sent: 0, failed: 0, lastError: null, lastAt: 0 };
-const diag = { wa: null, lib: null, incoming: 0, history: 0, shown: 0, undecryptable: 0, lastIn: 0, lastUndecryptable: 0, logged: '' };
+const diag = { wa: null, lib: null, incoming: 0, history: 0, shown: 0, undecryptable: 0, lastIn: 0, lastUndecryptable: 0, logged: '', ptt: null };
 try {
   diag.lib = JSON.parse(fs.readFileSync(path.join(HERE, 'node_modules', 'baileys', 'package.json'), 'utf8')).version;
 } catch {
@@ -455,7 +455,7 @@ function status() {
     error: lastError,
     rev,
     store: REMOTE ? { ok: remote.ok, at: remote.at, error: remote.error } : null,
-    diag: { wa: diag.wa, lib: diag.lib, incoming: diag.incoming, shown: diag.shown, undecryptable: diag.undecryptable, history: diag.history, subs: subs.length, push: pushStats },
+    diag: { wa: diag.wa, lib: diag.lib, incoming: diag.incoming, shown: diag.shown, undecryptable: diag.undecryptable, history: diag.history, subs: subs.length, push: pushStats, ptt: diag.ptt },
   };
 }
 const pushStatus = () => broadcast(status());
@@ -593,11 +593,27 @@ function toLite(m) {
   }
 }
 
+// مرجع تنزيل مختصر: المفتاح وحقول الوسائط فقط (بلا الصورة المصغّرة jpegThumbnail التي تكبر
+// الملف المحفوظ أضعافاً). يكفي للتنزيل ولإعادة الرفع حين تنتهي صلاحية الرابط عند واتساب.
+const MEDIA_FIELDS = ['url', 'directPath', 'mediaKey', 'mediaKeyTimestamp', 'mimetype', 'fileEncSha256', 'fileSha256', 'fileLength', 'fileName', 'caption', 'seconds', 'ptt', 'width', 'height', 'pageCount', 'title'];
+const MEDIA_MAX = 3000;
+function slimMedia(m) {
+  const c = normalizeMessageContent(m.message);
+  const type = c && getContentType(c);
+  const body = c?.[type];
+  if (!body) return m;
+  const slim = {};
+  for (const f of MEDIA_FIELDS) if (body[f] != null) slim[f] = body[f];
+  return { key: m.key, messageTimestamp: m.messageTimestamp, message: { [type]: slim } };
+}
 function rememberMedia(m, lite) {
   if (!lite?.media) return;
-  media[lite.id] = { m, at: Date.now() };
+  media[lite.id] = { m: slimMedia(m), at: Date.now() };
   const cut = Date.now() - MEDIA_DAYS * 86400000;
-  for (const [k, v] of Object.entries(media)) if (v.at < cut) delete media[k];
+  const ids = Object.keys(media);
+  for (const k of ids) if (media[k].at < cut) delete media[k];
+  const left = Object.keys(media);
+  if (left.length > MEDIA_MAX) for (const k of left.sort((a, b) => media[a].at - media[b].at).slice(0, left.length - MEDIA_MAX)) delete media[k];
   saveLater('media.enc', () => media, 1500);
 }
 
@@ -1094,7 +1110,11 @@ async function sendMedia(chat, type, buf, mime, caption, fileName) {
   let content;
   if (type === 'ptt') {
     const ogg = await toOpus(buf);
+    const pages = oggPages(ogg);
+    const tags = pages?.[1] ? ogg.subarray(pages[1].start + pages[1].hlen, pages[1].start + pages[1].hlen + pages[1].len).toString('latin1', 12, 20) : '?';
     content = { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true, seconds: await audioSeconds(ogg) };
+    diag.ptt = { at: Date.now(), inMime: mime || '?', inBytes: buf.length, outBytes: ogg.length, pages: pages?.length || 0, vendor: tags, seconds: content.seconds };
+    console.log(`بصمة: ${diag.ptt.inMime} ${buf.length}B ⇒ ogg/opus ${ogg.length}B · ${pages?.length || 0} صفحات · ${tags} · ${content.seconds}ث`);
   } else if (type === 'image') {
     content = { image: buf, caption: caption || undefined, mimetype: mime || 'image/jpeg' };
   } else if (type === 'video') {
@@ -1106,6 +1126,12 @@ async function sendMedia(chat, type, buf, mime, caption, fileName) {
   const m = await sock.sendMessage(jid, content);
   recentlySent.set(m.key.id, Date.now());
   keepSent(m);
+  if (type === 'ptt' && diag.ptt) {
+    const a = m.message?.audioMessage || {};
+    diag.ptt.sent = { ptt: !!a.ptt, mime: a.mimetype, len: Number(a.fileLength || 0), path: String(a.directPath || '').split('/').slice(0, 3).join('/'), seconds: a.seconds, waveform: !!a.waveform?.length };
+    console.log('بصمة أُرسلت:', JSON.stringify(diag.ptt.sent));
+    pushStatus();
+  }
   const lite = toLite(m);
   if (lite) rememberMedia(m, lite);
   return { id: m.key.id, ts: Number(m.messageTimestamp || 0) * 1000 || Date.now(), chat: jid, lite };
@@ -1299,7 +1325,17 @@ export const server = http.createServer(async (req, res) => {
       const ref = media[id];
       if (!ref) return json(res, 404, { ok: false, error: 'gone' });
       await ensureConnected();
-      let buf = await downloadMediaMessage(ref.m, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
+      let buf;
+      try {
+        buf = await downloadMediaMessage(ref.m, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
+      } catch (e) {
+        // الرابط عند واتساب انتهى (404/410): نطلب من الهاتف إعادة رفعه ثم نعيد التنزيل
+        console.error('تعذّر تنزيل وسائط، أطلب إعادة رفعها:', String(e?.message || e).slice(0, 120));
+        const fresh = await sock.updateMediaMessage(ref.m);
+        ref.m = slimMedia(fresh);
+        saveLater('media.enc', () => media, 1500);
+        buf = await downloadMediaMessage(fresh, 'buffer', {});
+      }
       const lite = toLite(ref.m);
       let mime = lite?.mime || 'application/octet-stream';
       if (lite?.type === 'ptt' || lite?.type === 'audio') {
@@ -1311,9 +1347,9 @@ export const server = http.createServer(async (req, res) => {
     }
 
     if (route === 'POST /api/media-done') {
-      const b = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8') || '{}');
-      for (const id of b.ids || []) delete media[id];
-      saveLater('media.enc', () => media, 1500);
+      // كان يحذف المرجع بعد أول تنزيل فلا يجده جهاز ثانٍ («انتهت مدة الوسائط»). يبقى الآن
+      // MEDIA_DAYS يوماً لكل الأجهزة؛ الطلب مقبول لتوافق النسخ القديمة من التطبيق.
+      await readBody(req, 64 * 1024);
       return json(res, 200, { ok: true });
     }
 
