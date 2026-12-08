@@ -60,7 +60,7 @@ const VERSION = '1.0.0';
 const HOST = process.env.HOST || '0.0.0.0';
 const PORT = Number(process.env.PORT || 8080);
 const ACCESS_KEY = (process.env.ACCESS_KEY || '').trim();
-const STATE_DIR = process.env.STATE_DIR || path.join(HERE, 'data');
+const STATE_DIR = pickStateDir();
 const PUBLIC_DIR = path.join(HERE, 'public');
 const MAX_UPLOAD = 64 * 1024 * 1024;
 const QUEUE_MAX = 20000;
@@ -69,10 +69,41 @@ const HISTORY_PER_CHAT = 40;
 const HISTORY_MAX = 4000;
 
 if (ACCESS_KEY.length < 24) {
-  console.error('ACCESS_KEY مطلوب (24 حرفاً على الأقل) — انسخه من شاشة «رسائل المالك» في برنامج الناصر');
-  process.exit(1);
+  // بلا مفتاح لا يعمل شيء — لكن لا نخرج: الخروج يُظهر في المنصة «فشل النشر» بلا سبب.
+  // نبقى نرد على /ping بسبب واضح يقرؤه برنامج الناصر، وعلى غيره برسالة نصية.
+  const msg = 'ACCESS_KEY مفقود أو أقصر من 24 حرفاً — أضفه في متغيرات البيئة على الاستضافة (زر «نسخ .env» في شاشة «رسائل المالك») ثم أعد النشر';
+  console.error(msg);
+  http.createServer((req, res) => {
+    const ping = (req.url || '').split('?')[0] === '/ping';
+    res.writeHead(ping ? 200 : 503, {
+      'content-type': ping ? 'application/json' : 'text/plain; charset=utf-8',
+      'access-control-allow-origin': '*',
+      'cache-control': 'no-store',
+    });
+    res.end(ping ? JSON.stringify({ ok: false, app: 'owner-chat', v: VERSION, error: 'no-key' }) : msg);
+  }).listen(PORT, HOST);
+  await new Promise(() => {}); // يوقف تقييم باقي الملف؛ الخادم الصغير يبقى يعمل
 }
-fs.mkdirSync(STATE_DIR, { recursive: true });
+
+// مجلد الحالة: بعض الاستضافات تشغّل الحاوية بنظام ملفات لا يُكتب فيه (ظهر على Hostless:
+// ‎ENOENT '/app/data'). نجرّب بالترتيب ونأخذ أول مجلد يقبل الكتابة فعلاً؛ المؤقت يكفي لأن
+// الحالة محفوظة مشفّرة على GitHub/HF وتُستعاد عند كل تشغيل.
+function pickStateDir() {
+  const tries = [process.env.STATE_DIR, path.join(HERE, 'data'), path.join(os.tmpdir(), 'owner-chat-data')];
+  for (const d of [...new Set(tries.filter(Boolean))]) {
+    try {
+      fs.mkdirSync(d, { recursive: true });
+      const probe = path.join(d, `.w${process.pid}`);
+      fs.writeFileSync(probe, '1');
+      fs.rmSync(probe, { force: true });
+      if (d !== tries[0]) console.error(`مجلد الحالة: ${d} (البديل)`);
+      return d;
+    } catch (e) {
+      console.error(`مجلد الحالة ${d} لا يُكتب فيه (${e.code || e.message}) — أجرّب التالي`);
+    }
+  }
+  throw new Error('لا يوجد مجلد قابل للكتابة لحالة الخادم');
+}
 
 // ─────────────────────────── التشفير والملفات ───────────────────────────
 const encKey = crypto.createHash('sha256').update(`alnaser-owner-chat:${ACCESS_KEY}`).digest();
@@ -313,6 +344,9 @@ let connected = false;
 let qrSvg = null;
 let lastError = null;
 let reconnectTimer = null;
+let replacedCount = 0;
+let closing = false; // إغلاق منظّم جارٍ (SIGTERM)
+const REPLACED = DisconnectReason.connectionReplaced ?? 440;
 
 const q = load('queue.enc', { seq: 0, items: [] }); // طابور ما لم يستلمه الآيفون
 const media = load('media.enc', {}); // id ⇒ { m: WAMessage, at }
@@ -565,6 +599,7 @@ async function connect() {
     if (u.connection === 'open') {
       connected = true;
       lastError = null;
+      replacedCount = 0;
       qrSvg = null;
       if (store?.creds?.me?.name && myJid()) setName(myJid(), store.creds.me.name);
       console.log(`متصل بواتساب: ${myNumber()}`);
@@ -579,6 +614,17 @@ async function connect() {
         store = null;
         lastError = 'logged_out';
         sessionChanged(true);
+      } else if (closing) {
+        // إغلاق منظّم: لا إعادة اتصال
+      } else if (code === REPLACED) {
+        // نسخة أخرى من الخادم متصلة بالرقم نفسه (نشر بلا توقف، Review app، أكثر من نسخة):
+        // نتراجع بمهلة متزايدة بدل التصارع — النسخة القديمة تُغلق عادةً خلال دقيقة أو اثنتين.
+        replacedCount++;
+        lastError = 'replaced';
+        const wait = Math.min(8, 2 ** Math.min(replacedCount - 1, 3)) * 60000;
+        console.log(`نسخة أخرى أخذت الاتصال — محاولة بعد ${wait / 60000} دقيقة`);
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => connect().catch(() => {}), wait);
       } else if (linked() || code === DisconnectReason.restartRequired) {
         lastError = code === DisconnectReason.restartRequired ? null : `closed_${code ?? 'unknown'}`;
         clearTimeout(reconnectTimer);
@@ -1169,7 +1215,6 @@ if (PUBLIC_URL) {
 }
 
 // إغلاق منظّم (إعادة تشغيل الاستضافة): يُحفظ كل شيء قبل الخروج
-let closing = false;
 async function shutdown(sig) {
   if (closing) return;
   closing = true;
